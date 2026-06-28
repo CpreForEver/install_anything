@@ -55,17 +55,21 @@ ia -r
 
 ## What it does
 
+`ia` doesn't just drop binaries somewhere — it makes apps appear in your system menu.
+
 | Input | What happens |
 |---|---|
-| `.AppImage` | Copies to `~/.local/bin/`, creates desktop entry, adds to dock |
-| `.deb` | Installs via `apt` |
-| `.rpm` | Installs via `dnf` / `yum` / `rpm` |
-| `.snap` | Installs via `snap` |
-| `.flatpak` | Installs via `flatpak` (adds Flathub if needed) |
-| `.tar.gz` / `.tar.xz` / etc. | Extracts, finds executables, symlinks to `~/.local/bin/` |
-| Source archive (with Makefile/CMake) | Builds and installs automatically |
+| `.AppImage` | Copies to `~/.local/bin/`, creates a desktop entry with extracted icon, adds to your dock |
+| `.tar.gz` / `.tar.xz` / etc. | Extracts, finds executables, symlinks to `~/.local/bin/`, copies any `.desktop` files into your app menu |
+| `.deb` | Installs via `apt` (desktop entries handled by the package) |
+| `.rpm` | Installs via `dnf` / `yum` / `rpm` (desktop entries handled by the package) |
+| `.snap` | Installs via `snap` (desktop entries handled by snap) |
+| `.flatpak` | Installs via `flatpak` (desktop entries handled by flatpak) |
+| Source archive (with Makefile/CMake) | Builds and installs automatically, symlinks binaries |
 | Package name | Searches your repos and installs the best match |
 | URL (`-u` flag) | Downloads then installs |
+
+For AppImages and tarballs, `ia` does the desktop integration work that you'd otherwise have to do by hand — extracting icons, generating `.desktop` files, and adding apps to your launch bar.
 
 ## Rollback
 
