@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Mock AppImage v1.0.0 for unit testing
+# When run with --appimage-extract, creates a mock squashfs-root structure
+
+set -euo pipefail
+
+APP_VERSION="1.0.0"
+APP_NAME="MockApp"
+APP_ICON="mockapp"
+
+if [[ "${1:-}" == "--appimage-extract" ]]; then
+    EXTRACT_DIR="${PWD}/squashfs-root"
+    mkdir -p "$EXTRACT_DIR"
+    mkdir -p "$EXTRACT_DIR/share/applications"
+    mkdir -p "$EXTRACT_DIR/share/MockApp/resources/images"
+    mkdir -p "$EXTRACT_DIR/bin"
+
+    # Create a mock desktop file
+    cat > "$EXTRACT_DIR/share/applications/MockApp.desktop" <<EOF
+[Desktop Entry]
+Name=${APP_NAME}
+GenericName=Mock Application
+Icon=/usr/share/MockApp/resources/images/${APP_ICON}.png
+Exec=MockApp %U
+Terminal=false
+Type=Application
+Comment=A mock application for testing
+Categories=Utility;
+Keywords=test;mock;
+StartupNotify=false
+StartupWMClass=MockApp
+EOF
+
+    # Create a mock icon (1x1 pixel PNG)
+    # This is a minimal valid PNG file
+    printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' > "$EXTRACT_DIR/${APP_ICON}.png"
+    cp "$EXTRACT_DIR/${APP_ICON}.png" "$EXTRACT_DIR/share/MockApp/resources/images/${APP_ICON}.png"
+
+    # Create a .DirIcon symlink
+    ln -sf "${APP_ICON}.png" "$EXTRACT_DIR/.DirIcon"
+
+    # Create a mock binary
+    cat > "$EXTRACT_DIR/bin/MockApp" <<'EOF'
+#!/usr/bin/env bash
+echo "MockApp ${APP_VERSION}"
+EOF
+    chmod +x "$EXTRACT_DIR/bin/MockApp"
+
+    # Create AppRun
+    cat > "$EXTRACT_DIR/AppRun" <<EOF
+#!/usr/bin/env bash
+exec "\$(dirname "\$0")/bin/MockApp" "\$@"
+EOF
+    chmod +x "$EXTRACT_DIR/AppRun"
+
+    echo "Extracted to ${EXTRACT_DIR}"
+    exit 0
+fi
+
+# For any other flag, just exit cleanly
+exit 0

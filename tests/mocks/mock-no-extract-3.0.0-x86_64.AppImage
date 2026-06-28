@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Mock AppImage v3.0.0 that does NOT support --appimage-extract
+# Used to test the fallback path when extraction fails
+
+set -euo pipefail
+
+# Always exit cleanly, never extract
+exit 0

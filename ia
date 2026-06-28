@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# ia — install_anything
+# Entry point for the install_anything application.
+# Supports bash and zsh. Ubuntu only.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Shell detection & validation
+# ---------------------------------------------------------------------------
+
+# ZSH_NAME is set by zsh; BASH_VERSION is set by bash.
+# Fish sets different variables, but since this is a bash script,
+# it can only be sourced/run directly under bash. We still add guards
+# in case the user sources it from another shell.
+
+_detected_shell="unknown"
+
+if [[ -n "${BASH_VERSION:-}" ]]; then
+    _detected_shell="bash"
+elif [[ -n "${ZSH_VERSION:-}" ]]; then
+    _detected_shell="zsh"
+elif [[ -n "${FISH_VERSION:-}" ]] || [[ -n "${__fish_config_dir:-}" ]]; then
+    _detected_shell="fish"
+fi
+
+if [[ "$_detected_shell" != "bash" && "$_detected_shell" != "zsh" ]]; then
+    cat >&2 <<-'EOF'
+ERROR: ia requires bash or zsh to run.
+This script cannot execute under fish or other shells.
+
+Run it explicitly with:
+
+    bash ia ...
+    zsh ia ...
+EOF
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Linux distribution detection & validation
+# ---------------------------------------------------------------------------
+
+_detect_distro() {
+    local distro="unknown"
+
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        distro=$(source /etc/os-release && printf '%s' "${ID:-unknown}")
+    elif command -v lsb_release &>/dev/null; then
+        distro=$(lsb_release -si 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    elif [[ -f /etc/lsb-release ]]; then
+        # shellcheck source=/dev/null
+        distro=$(source /etc/lsb-release && printf '%s' "${DISTRIB_ID,,}")
+    elif [[ -f /etc/debian_version ]]; then
+        distro="debian"
+    fi
+
+    printf '%s' "$distro"
+}
+
+_current_distro=$(_detect_distro)
+
+if [[ "$_current_distro" != "ubuntu" ]]; then
+    cat >&2 <<-EOF
+WARNING: ia currently only supports Ubuntu.
+Detected distribution: ${_current_distro}
+Please run ia on an Ubuntu system.
+EOF
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# AppImage helpers
+# ---------------------------------------------------------------------------
+
+_sanitize_filename() {
+    local input="$1"
+    printf '%s' "$input" | tr '[:upper:]' '[:lower:]' | tr ' ' '_' | tr -cd 'a-z0-9_.-'
+}
+
+_parse_desktop_field() {
+    local file="$1"
+    local key="$2"
+    grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2- || true
+}
+
+_extract_version() {
+    # Extract version from AppImage filename, e.g. "AnycubicSlicer-1.3.9.4-x86_64.AppImage" → "1.3.9.4"
+    local basename_appimage="$1"
+    local stripped="${basename_appimage%.AppImage}"
+    stripped="${stripped%.appimage}"
+    # Remove trailing architecture suffix like -x86_64, -amd64, -arm64
+    stripped=$(echo "$stripped" | sed -E 's/-(x86_64|amd64|arm64|aarch64)$//')
+    # Extract the LAST version-like pattern (handles apps like "Qt5-2.0" correctly)
+    echo "$stripped" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | tail -n1
+}
+
+_check_existing_version() {
+    # Check if a version of this app is already installed in ~/.local/bin
+    # Returns: "newer", "same", "older", or "none"
+    local app_id="$1"
+    local new_version="$2"
+    local install_dir="$HOME/.local/bin"
+    local best_version=""
+
+    # Extract the app name part (without version and arch suffix) for matching
+    local name_prefix
+    name_prefix=$(echo "$app_id" | sed -E 's/-[0-9]+\.[0-9]+(\.[0-9]+)*-.*$//')
+
+    # Find existing AppImages matching this app's name (case-insensitive)
+    while IFS= read -r existing; do
+        [[ -f "$existing" ]] || continue
+        local existing_basename
+        existing_basename=$(basename "$existing")
+        local existing_version
+        existing_version=$(_extract_version "$existing_basename")
+        [[ -z "$existing_version" ]] && continue
+
+        if [[ -z "$best_version" ]]; then
+            best_version="$existing_version"
+        else
+            # Compare versions: sort -V puts them in order, last line is highest
+            local higher
+            higher=$(printf '%s\n%s\n' "$best_version" "$existing_version" | sort -V | tail -n1)
+            if [[ "$higher" == "$existing_version" ]]; then
+                best_version="$existing_version"
+            fi
+        fi
+    done < <(find "$install_dir" -maxdepth 1 \( -iname "${name_prefix}*.AppImage" -o -iname "${name_prefix}*.appimage" \) 2>/dev/null)
+
+    if [[ -z "$best_version" ]]; then
+        echo "none"
+        return
+    fi
+
+    local result
+    result=$(printf '%s\n%s\n' "$new_version" "$best_version" | sort -V | head -n1)
+    if [[ "$result" == "$new_version" && "$new_version" != "$best_version" ]]; then
+        echo "older"
+    elif [[ "$new_version" == "$best_version" ]]; then
+        echo "same"
+    else
+        echo "newer"
+    fi
+}
+
+_install_appimage() {
+    local appimage_path="$1"
+    local install_dir="$HOME/.local/bin"
+    local apps_dir="$HOME/.local/share/applications"
+    local icons_dir="$HOME/.local/share/icons"
+
+    if [[ ! -f "$appimage_path" ]]; then
+        echo "Error: '$appimage_path' is not a file." >&2
+        return 1
+    fi
+
+    if [[ ! "$appimage_path" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
+        echo "Error: '$appimage_path' does not appear to be an AppImage." >&2
+        return 1
+    fi
+
+    mkdir -p "$install_dir" "$apps_dir" "$icons_dir"
+
+    local basename_appimage
+    basename_appimage=$(basename "$appimage_path")
+    local app_id
+    app_id=$(_sanitize_filename "${basename_appimage%.*}")
+    local app_version
+    app_version=$(_extract_version "$basename_appimage")
+    [[ -z "$app_version" ]] && app_version="unknown"
+    local dest="$install_dir/$basename_appimage"
+
+    # Check for existing installations of the same app
+    local version_status
+    version_status=$(_check_existing_version "$app_id" "$app_version")
+    if [[ "$version_status" == "same" ]]; then
+        echo "${app_id} version ${app_version} is already installed. Nothing to do."
+        return 0
+    elif [[ "$version_status" == "older" ]]; then
+        echo "${app_id} version ${app_version} is older than the installed version. Skipping."
+        return 0
+    elif [[ "$version_status" == "newer" ]]; then
+        echo "Upgrading ${app_id} to version ${app_version}."
+    else
+        echo "Installing ${app_id} version ${app_version}."
+    fi
+
+    if [[ -f "$dest" ]]; then
+        echo "Warning: overwriting existing $dest" >&2
+    fi
+
+    cp "$appimage_path" "$dest"
+    chmod +x "$dest"
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    local extracted_desktop=""
+    local app_name="$app_id"
+    local icon_name="$app_id"
+
+    # Attempt to extract metadata from the AppImage
+    if (cd "$tmpdir" && "$dest" --appimage-extract >/dev/null 2>&1); then
+        extracted_desktop=$(find "$tmpdir/squashfs-root" -name "*.desktop" | head -n1 || true)
+
+        if [[ -n "$extracted_desktop" && -f "$extracted_desktop" ]]; then
+            local parsed_name
+            parsed_name=$(_parse_desktop_field "$extracted_desktop" "Name")
+            [[ -n "$parsed_name" ]] && app_name="$parsed_name"
+
+            local parsed_icon
+            parsed_icon=$(_parse_desktop_field "$extracted_desktop" "Icon")
+            if [[ -n "$parsed_icon" ]]; then
+                # If it's an absolute path, extract just the filename
+                if [[ "$parsed_icon" == /* ]]; then
+                    parsed_icon=$(basename "$parsed_icon")
+                fi
+                icon_name="$parsed_icon"
+            fi
+        fi
+    fi
+
+    # Look for an icon inside the extracted squashfs-root
+    local icon_src=""
+    if [[ -d "$tmpdir/squashfs-root" ]]; then
+        # Try the icon name directly (with and without extension)
+        if [[ -f "$tmpdir/squashfs-root/$icon_name" ]]; then
+            icon_src="$tmpdir/squashfs-root/$icon_name"
+        elif [[ -f "$tmpdir/squashfs-root/${icon_name}.png" ]]; then
+            icon_src="$tmpdir/squashfs-root/${icon_name}.png"
+        elif [[ -f "$tmpdir/squashfs-root/${icon_name}.svg" ]]; then
+            icon_src="$tmpdir/squashfs-root/${icon_name}.svg"
+        # Try .DirIcon as fallback
+        elif [[ -f "$tmpdir/squashfs-root/.DirIcon" ]]; then
+            icon_src="$tmpdir/squashfs-root/.DirIcon"
+        fi
+        # If still not found, search recursively by filename
+        if [[ -z "$icon_src" ]]; then
+            local icon_basename
+            icon_basename=$(basename "$icon_name")
+            icon_src=$(find "$tmpdir/squashfs-root" -name "$icon_basename" -type f 2>/dev/null | head -n1 || true)
+        fi
+    fi
+
+    local local_icon_path=""
+    if [[ -n "$icon_src" ]]; then
+        local ext="${icon_src##*.}"
+        [[ "$ext" == "$icon_src" ]] && ext="png"
+        cp "$icon_src" "$icons_dir/${app_id}.${ext}"
+        local_icon_path="$icons_dir/${app_id}.${ext}"
+    fi
+
+    local desktop_filename="${app_id}.desktop"
+    local dest_desktop="$apps_dir/$desktop_filename"
+
+    local comment categories
+    comment=""
+    categories=""
+    if [[ -n "$extracted_desktop" && -f "$extracted_desktop" ]]; then
+        comment=$(_parse_desktop_field "$extracted_desktop" "Comment" || true)
+        categories=$(_parse_desktop_field "$extracted_desktop" "Categories" || true)
+    fi
+
+    # Ask user before creating desktop entry
+    echo ""
+    echo "--- Desktop Entry ---"
+    echo "  Name:    ${app_name}"
+    echo "  Version: ${app_version}"
+    [[ -n "$icon_src" ]] && echo "  Icon:    ${app_id}.${icon_src##*.}"
+    [[ -n "$comment" ]] && echo "  Comment: ${comment}"
+    echo ""
+    read -r -p "Create desktop entry and add to launch bar? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        echo "Skipping desktop entry creation."
+        rm -rf "$tmpdir"
+        return 0
+    fi
+
+    local final_icon="${local_icon_path:-$icon_name}"
+    cat > "$dest_desktop" <<-EOF
+[Desktop Entry]
+Name=${app_name}
+Exec=${dest}
+Type=Application
+Terminal=false
+Icon=${final_icon}
+EOF
+
+    # Sanitize: remove newlines and ensure no special characters break the desktop entry
+    if [[ -n "$comment" ]]; then
+        comment=$(printf '%s' "$comment" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+        echo "Comment=${comment}" >> "$dest_desktop"
+    fi
+    if [[ -n "$categories" ]]; then
+        categories=$(printf '%s' "$categories" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+        echo "Categories=${categories}" >> "$dest_desktop"
+    fi
+
+    chmod +x "$dest_desktop"
+
+    if command -v update-desktop-database &>/dev/null; then
+        update-desktop-database "$apps_dir" 2>/dev/null || true
+    fi
+
+    # Add to Ubuntu launch bar (GNOME dock favorites) only if not already there
+    local current_favorites
+    current_favorites=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null || echo "[]")
+
+    # Check if the desktop entry is already in favorites
+    if echo "$current_favorites" | grep -qF "'${desktop_filename}'"; then
+        echo "'${app_name}' is already in the launch bar."
+    else
+        # Use gsettings to safely append to the list
+        # gsettings handles list types properly, avoiding string manipulation issues
+        local new_entry="'${desktop_filename}'"
+        if [[ "$current_favorites" == "[]" ]] || [[ -z "$(echo "$current_favorites" | tr -d '[:space:]')" ]]; then
+            gsettings set org.gnome.shell favorite-apps "[${new_entry}]"
+        else
+            # Remove trailing ] and append the new entry
+            local trimmed="${current_favorites%\]  ]}"
+            trimmed="${trimmed%\]}"
+            trimmed=$(echo "$trimmed" | sed 's/[[:space:]]*$//')
+            gsettings set org.gnome.shell favorite-apps "${trimmed}, ${new_entry}]"
+        fi
+        echo "Added '${app_name}' to the Ubuntu launch bar."
+    fi
+
+    rm -rf "$tmpdir"
+    echo "Installed ${app_name} successfully."
+}
+
+_install_deb() {
+    local deb_path="$1"
+
+    if [[ ! -f "$deb_path" ]]; then
+        echo "Error: '$deb_path' is not a file." >&2
+        return 1
+    fi
+
+    if [[ ! "$deb_path" =~ \.[Dd][Ee][Bb]$ ]]; then
+        echo "Error: '$deb_path' does not appear to be a .deb package." >&2
+        return 1
+    fi
+
+    # Resolve to absolute path for clarity in confirmation
+    local abs_deb_path
+    abs_deb_path=$(readlink -f "$deb_path" 2>/dev/null || realpath "$deb_path" 2>/dev/null || echo "$deb_path")
+    local deb_basename
+    deb_basename=$(basename "$abs_deb_path")
+
+    echo "Installing ${deb_basename}..."
+    echo "Package path: ${abs_deb_path}"
+    echo "This requires sudo privileges."
+    echo ""
+
+    # Ask for confirmation before running sudo
+    read -r -p "Proceed with installation? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        echo "Installation cancelled."
+        return 0
+    fi
+
+    # Install using apt
+    sudo apt install -y "$abs_deb_path"
+    local exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+        echo "Installed ${deb_basename} successfully."
+    else
+        echo "Error: Failed to install ${deb_basename} (exit code: $exit_code)." >&2
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+main() {
+    echo "ia (install_anything)"
+    echo "Detected shell: ${_detected_shell}"
+    echo "Detected distro: ${_current_distro}"
+    echo "All checks passed. Application ready."
+
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: ia <AppImage-path|deb-path>"
+        exit 0
+    fi
+
+    local arg="$1"
+    if [[ -f "$arg" && "$arg" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
+        _install_appimage "$arg"
+    elif [[ -f "$arg" && "$arg" =~ \.[Dd][Ee][Bb]$ ]]; then
+        _install_deb "$arg"
+    else
+        echo "Error: Unrecognized input '$arg'."
+        echo "Provide an AppImage or .deb file to install."
+        exit 1
+    fi
+}
+
+main "$@"

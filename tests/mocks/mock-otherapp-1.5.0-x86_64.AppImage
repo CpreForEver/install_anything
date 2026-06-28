@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Mock AppImage v1.5.0 for a different app (OtherApp)
+# Used to test that version checking doesn't cross-app
+
+set -euo pipefail
+
+APP_VERSION="1.5.0"
+APP_NAME="OtherApp"
+APP_ICON="otherapp"
+
+if [[ "${1:-}" == "--appimage-extract" ]]; then
+    EXTRACT_DIR="${PWD}/squashfs-root"
+    mkdir -p "$EXTRACT_DIR"
+    mkdir -p "$EXTRACT_DIR/share/applications"
+    mkdir -p "$EXTRACT_DIR/bin"
+
+    cat > "$EXTRACT_DIR/share/applications/OtherApp.desktop" <<EOF
+[Desktop Entry]
+Name=${APP_NAME}
+GenericName=Other Application
+Icon=${APP_ICON}
+Exec=OtherApp %U
+Terminal=false
+Type=Application
+Comment=Another mock application for testing
+Categories=Utility;
+StartupNotify=false
+StartupWMClass=OtherApp
+EOF
+
+    printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' > "$EXTRACT_DIR/${APP_ICON}.png"
+    ln -sf "${APP_ICON}.png" "$EXTRACT_DIR/.DirIcon"
+
+    cat > "$EXTRACT_DIR/bin/OtherApp" <<EOF
+#!/usr/bin/env bash
+echo "OtherApp ${APP_VERSION}"
+EOF
+    chmod +x "$EXTRACT_DIR/bin/OtherApp"
+
+    cat > "$EXTRACT_DIR/AppRun" <<EOF
+#!/usr/bin/env bash
+exec "\$(dirname "\$0")/bin/OtherApp" "\$@"
+EOF
+    chmod +x "$EXTRACT_DIR/AppRun"
+
+    echo "Extracted to ${EXTRACT_DIR}"
+    exit 0
+fi
+
+exit 0
