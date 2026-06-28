@@ -30,12 +30,12 @@ assert_eq() {
     local test_name="$3"
     if [[ "$expected" == "$actual" ]]; then
         echo -e "${GREEN}PASS${NC}: $test_name"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: $test_name"
         echo "  Expected: '$expected'"
         echo "  Actual:   '$actual'"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 }
 
@@ -45,12 +45,12 @@ assert_contains() {
     local test_name="$3"
     if [[ "$haystack" == *"$needle"* ]]; then
         echo -e "${GREEN}PASS${NC}: $test_name"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: $test_name"
         echo "  Expected to contain: '$needle'"
         echo "  Actual: '$haystack'"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 }
 
@@ -59,11 +59,11 @@ assert_file_exists() {
     local test_name="$2"
     if [[ -f "$filepath" ]]; then
         echo -e "${GREEN}PASS${NC}: $test_name"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: $test_name"
         echo "  File not found: '$filepath'"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 }
 
@@ -72,11 +72,11 @@ assert_file_not_exists() {
     local test_name="$2"
     if [[ ! -f "$filepath" ]]; then
         echo -e "${GREEN}PASS${NC}: $test_name"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: $test_name"
         echo "  File should not exist: '$filepath'"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 }
 
@@ -295,10 +295,10 @@ valid_tests=(
 for test_path in "${valid_tests[@]}"; do
     if [[ -f "$test_path" && "$test_path" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
         echo -e "${GREEN}PASS${NC}: Valid AppImage: $(basename "$test_path")"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: Should be valid AppImage: $(basename "$test_path")"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 done
 
@@ -313,10 +313,10 @@ invalid_tests=(
 for test_path in "${invalid_tests[@]}"; do
     if [[ ! -f "$test_path" ]] || [[ ! "$test_path" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
         echo -e "${GREEN}PASS${NC}: Invalid AppImage rejected: $(basename "$test_path")"
-        ((PASS++))
+        PASS=$((PASS + 1))
     else
         echo -e "${RED}FAIL${NC}: Should be rejected: $(basename "$test_path")"
-        ((FAIL++))
+        FAIL=$((FAIL + 1))
     fi
 done
 
@@ -342,30 +342,30 @@ cd "$ROOT_DIR"
 # Test valid .deb paths
 if [[ -f "$test_deb" ]]; then
     echo -e "${GREEN}PASS${NC}: Valid .deb file created"
-    ((PASS++))
+    PASS=$((PASS + 1))
 else
     echo -e "${RED}FAIL${NC}: Failed to create test .deb"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 
 # Test .deb extension matching
 result="$test_deb"
 if [[ "$result" =~ \.[Dd][Ee][Bb]$ ]]; then
     echo -e "${GREEN}PASS${NC}: .deb extension matched"
-    ((PASS++))
+    PASS=$((PASS + 1))
 else
     echo -e "${RED}FAIL${NC}: .deb extension not matched"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 
 # Test case-insensitive .deb extension
 result="/tmp/test.DEB"
 if [[ "$result" =~ \.[Dd][Ee][Bb]$ ]]; then
     echo -e "${GREEN}PASS${NC}: .DEB extension matched (case-insensitive)"
-    ((PASS++))
+    PASS=$((PASS + 1))
 else
     echo -e "${RED}FAIL${NC}: .DEB extension not matched"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 
 rm -f "$test_deb"

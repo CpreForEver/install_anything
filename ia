@@ -93,7 +93,9 @@ _extract_version() {
     # Remove trailing architecture suffix like -x86_64, -amd64, -arm64
     stripped=$(echo "$stripped" | sed -E 's/-(x86_64|amd64|arm64|aarch64)$//')
     # Extract the LAST version-like pattern (handles apps like "Qt5-2.0" correctly)
-    echo "$stripped" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | tail -n1
+    local version
+    version=$(echo "$stripped" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | tail -n1 || true)
+    echo "$version"
 }
 
 _check_existing_version() {
