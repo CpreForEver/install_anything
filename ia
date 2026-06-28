@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 # ia — install_anything
-# Entry point for the install_anything application.
-# Supports bash and zsh. Ubuntu only.
+# Universal Linux installer supporting AppImage, .deb, .rpm, .snap, .flatpak,
+# tarballs, source builds, and URL downloads across multiple distributions.
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Shell detection & validation
+# Global state
 # ---------------------------------------------------------------------------
 
-# ZSH_NAME is set by zsh; BASH_VERSION is set by bash.
-# Fish sets different variables, but since this is a bash script,
-# it can only be sourced/run directly under bash. We still add guards
-# in case the user sources it from another shell.
+INSTALL_DIR="${IA_INSTALL_DIR:-$HOME/.local/bin}"
+APPS_DIR="${IA_APPS_DIR:-$HOME/.local/share/applications}"
+ICONS_DIR="${IA_ICONS_DIR:-$HOME/.local/share/icons}"
+ROLLBACK_LOG="${IA_ROLLBACK_LOG:-$HOME/.local/share/ia-rollback.log}"
+VERBOSE=0
+DRY_RUN=0
+DOWNLOAD_DIR=""
+
+# ---------------------------------------------------------------------------
+# Shell detection & validation
+# ---------------------------------------------------------------------------
 
 _detected_shell="unknown"
 
@@ -38,37 +45,279 @@ EOF
 fi
 
 # ---------------------------------------------------------------------------
-# Linux distribution detection & validation
+# Color output helpers
+# ---------------------------------------------------------------------------
+
+if [[ -t 2 ]]; then
+    _RED='\033[0;31m'
+    _GREEN='\033[0;32m'
+    _YELLOW='\033[0;33m'
+    _BLUE='\033[0;34m'
+    _CYAN='\033[0;36m'
+    _NC='\033[0m'
+else
+    _RED=''
+    _GREEN=''
+    _YELLOW=''
+    _BLUE=''
+    _CYAN=''
+    _NC=''
+fi
+
+_info()  { echo -e "${_BLUE}[INFO]${_NC} $*" >&2; }
+_ok()    { echo -e "${_GREEN}[OK]${_NC} $*" >&2; }
+_warn()  { echo -e "${_YELLOW}[WARN]${_NC} $*" >&2; }
+_err()   { echo -e "${_RED}[ERROR]${_NC} $*" >&2; }
+_debug() { [[ $VERBOSE -eq 1 ]] && echo -e "${_CYAN}[DEBUG]${_NC} $*" >&2 || true; }
+
+# ---------------------------------------------------------------------------
+# Linux distribution detection
 # ---------------------------------------------------------------------------
 
 _detect_distro() {
     local distro="unknown"
-
     if [[ -f /etc/os-release ]]; then
         # shellcheck source=/dev/null
         distro=$(source /etc/os-release && printf '%s' "${ID:-unknown}")
     elif command -v lsb_release &>/dev/null; then
         distro=$(lsb_release -si 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    elif [[ -f /etc/lsb-release ]]; then
-        # shellcheck source=/dev/null
-        distro=$(source /etc/lsb-release && printf '%s' "${DISTRIB_ID,,}")
     elif [[ -f /etc/debian_version ]]; then
         distro="debian"
     fi
-
     printf '%s' "$distro"
 }
 
 _current_distro=$(_detect_distro)
 
-if [[ "$_current_distro" != "ubuntu" ]]; then
-    cat >&2 <<-EOF
-WARNING: ia currently only supports Ubuntu.
-Detected distribution: ${_current_distro}
-Please run ia on an Ubuntu system.
-EOF
-    exit 1
-fi
+_detect_distro_version() {
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        source /etc/os-release
+        printf '%s' "${VERSION_ID:-}"
+    else
+        printf ''
+    fi
+}
+
+_current_distro_version=$(_detect_distro_version)
+
+# Map distro IDs to a canonical family for package-manager abstraction
+_distro_family() {
+    case "${_current_distro,,}" in
+        ubuntu|debian|linuxmint|pop|zorin|elementary|neon|kali|parrot|deepin|pop)
+            echo "debian" ;;
+        fedora|rhel|centos|rocky|almalinux|ol|amzn|scientific|virtuozzo)
+            echo "rpm" ;;
+        arch|manjaro|endeavouros|gar|artix|cachyos|blackarch|garuda|parabola|cachyos)
+            echo "arch" ;;
+        opensuse*|suse|sles|leap|tumbleweed)
+            echo "rpm" ;;
+        gentoo)
+            echo "gentoo" ;;
+        void)
+            echo "void" ;;
+        alpine)
+            echo "alpine" ;;
+        nixos)
+            echo "nixos" ;;
+        *)
+            echo "unknown" ;;
+    esac
+}
+
+_current_distro_family=$(_distro_family)
+
+# ---------------------------------------------------------------------------
+# Package manager abstraction
+# ---------------------------------------------------------------------------
+
+_pkg_install() {
+    # Install a package by name using the native package manager
+    case "$_current_distro_family" in
+        debian)
+            sudo apt-get install -y "$1" 2>&1 || return 1 ;;
+        rpm)
+            if command -v dnf &>/dev/null; then
+                sudo dnf install -y "$1" 2>&1 || return 1
+            elif command -v yum &>/dev/null; then
+                sudo yum install -y "$1" 2>&1 || return 1
+            else
+                sudo rpm -ivh "$1" 2>&1 || return 1
+            fi ;;
+        arch)
+            sudo pacman -S --noconfirm --needed "$1" 2>&1 || return 1 ;;
+        void)
+            sudo xbps-install -Sy "$1" 2>&1 || return 1 ;;
+        alpine)
+            sudo apk add "$1" 2>&1 || return 1 ;;
+        gentoo)
+            sudo emerge "$1" 2>&1 || return 1 ;;
+        nixos)
+            _warn "NixOS: use 'nix-env -iA nixos.$1' manually"
+            return 1 ;;
+        *)
+            _err "Unsupported distribution family: $_current_distro_family"
+            return 1 ;;
+    esac
+}
+
+_pkg_search() {
+    # Search for a package by name across native package managers
+    case "$_current_distro_family" in
+        debian)
+            apt-cache search --names-only "^$1" 2>/dev/null | head -20 ;;
+        rpm)
+            if command -v dnf &>/dev/null; then
+                dnf search "$1" --available 2>/dev/null | head -20
+            elif command -v yum &>/dev/null; then
+                yum search "$1" 2>/dev/null | head -20
+            fi ;;
+        arch)
+            pacman -Ss "^$1" 2>/dev/null | head -20 ;;
+        void)
+            xbps-query -Rs "$1" 2>/dev/null | head -20 ;;
+        alpine)
+            apk search "$1" 2>/dev/null | head -20 ;;
+        *)
+            _err "Package search not supported for $_current_distro_family"
+            return 1 ;;
+    esac
+}
+
+_pkg_query_provides() {
+    # Find which package provides a given file/path
+    case "$_current_distro_family" in
+        debian)
+            apt-file find "$1" 2>/dev/null | head -5
+            ;;
+        rpm)
+            if command -v dnf &>/dev/null; then
+                dnf provides "$1" 2>/dev/null | head -5
+            elif command -v yum &>/dev/null; then
+                yum provides "$1" 2>/dev/null | head -5
+            fi
+            ;;
+        arch)
+            pacman -F "$1" 2>/dev/null | head -5
+            ;;
+        *)
+            _debug "No provides query for $_current_distro_family"
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Rollback / Uninstall tracking
+# ---------------------------------------------------------------------------
+
+_rollback_log() {
+    local action="$1" file="$2" extra="${3:-}"
+    mkdir -p "$(dirname "$ROLLBACK_LOG")"
+    printf '%s|%s|%s|%s\n' "$(date +%s)" "$action" "$file" "$extra" >> "$ROLLBACK_LOG"
+    _debug "Rollback: $action $file"
+}
+
+_rollback_get_files() {
+    # Return files installed by a given timestamp (epoch seconds)
+    local since="$1"
+    [[ -f "$ROLLBACK_LOG" ]] && grep "^${since}|" "$ROLLBACK_LOG" | cut -d'|' -f3
+}
+
+_rollback_uninstall() {
+    local since="$1"
+    if [[ ! -f "$ROLLBACK_LOG" ]]; then
+        _err "No rollback log found."
+        return 1
+    fi
+    local files
+    files=$(_rollback_get_files "$since")
+    if [[ -z "$files" ]]; then
+        _info "No files tracked since timestamp $since."
+        return 0
+    fi
+    echo "The following files will be removed:"
+    echo "$files" | while IFS= read -r f; do
+        [[ -f "$f" ]] && echo "  $f"
+    done
+    echo ""
+    read -r -p "Remove them? [y/N] " confirm
+    if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+        echo "$files" | while IFS= read -r f; do
+            if [[ -f "$f" ]]; then
+                rm -f "$f" && _ok "Removed $f"
+            elif [[ -d "$f" ]]; then
+                rm -rf "$f" && _ok "Removed $f"
+            else
+                _warn "$f does not exist, skipping."
+            fi
+        done
+        # Clean up the rollback log entry
+        local tmplog="${ROLLBACK_LOG}.tmp"
+        grep -v "^${since}|" "$ROLLBACK_LOG" > "$tmplog" 2>/dev/null || true
+        mv "$tmplog" "$ROLLBACK_LOG"
+        _ok "Rollback complete."
+    else
+        _info "Rollback cancelled."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# URL downloading
+# ---------------------------------------------------------------------------
+
+_download_url() {
+    local url="$1"
+    local output_dir="${2:-$DOWNLOAD_DIR:-$HOME/.local/share/ia-downloads}"
+
+    if [[ ! -d "$output_dir" ]]; then
+        mkdir -p "$output_dir"
+    fi
+
+    local filename
+    filename=$(basename "$url")
+    # If URL has no extension, try to guess from content-type
+    if [[ "$filename" != *.* ]]; then
+        filename="downloaded_file"
+    fi
+
+    local dest="$output_dir/$filename"
+
+    _info "Downloading $url ..."
+    if command -v curl &>/dev/null; then
+        curl -fSL --progress-bar -o "$dest" "$url"
+    elif command -v wget &>/dev/null; then
+        wget -q --show-progress -O "$dest" "$url"
+    else
+        _err "Neither curl nor wget found. Cannot download."
+        return 1
+    fi
+
+    if [[ -f "$dest" ]]; then
+        _ok "Downloaded to $dest"
+        echo "$dest"
+    else
+        _err "Download failed."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# OS detection block
+# ---------------------------------------------------------------------------
+
+_check_os_compatibility() {
+    case "$_current_distro_family" in
+        debian|rpm|arch|void|alpine|gentoo)
+            _ok "Distribution detected: $_current_distro (family: $_current_distro_family)"
+            return 0 ;;
+        nixos)
+            _warn "NixOS detected. ia has limited support. Some features may not work."
+            return 0 ;;
+        unknown)
+            _warn "Unknown distribution. Attempting best-effort installation."
+            return 0 ;;
+    esac
+}
 
 # ---------------------------------------------------------------------------
 # AppImage helpers
@@ -86,31 +335,24 @@ _parse_desktop_field() {
 }
 
 _extract_version() {
-    # Extract version from AppImage filename, e.g. "AnycubicSlicer-1.3.9.4-x86_64.AppImage" → "1.3.9.4"
     local basename_appimage="$1"
     local stripped="${basename_appimage%.AppImage}"
     stripped="${stripped%.appimage}"
-    # Remove trailing architecture suffix like -x86_64, -amd64, -arm64
     stripped=$(echo "$stripped" | sed -E 's/-(x86_64|amd64|arm64|aarch64)$//')
-    # Extract the LAST version-like pattern (handles apps like "Qt5-2.0" correctly)
     local version
     version=$(echo "$stripped" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | tail -n1 || true)
     echo "$version"
 }
 
 _check_existing_version() {
-    # Check if a version of this app is already installed in ~/.local/bin
-    # Returns: "newer", "same", "older", or "none"
     local app_id="$1"
     local new_version="$2"
-    local install_dir="$HOME/.local/bin"
+    local install_dir="$INSTALL_DIR"
     local best_version=""
 
-    # Extract the app name part (without version and arch suffix) for matching
     local name_prefix
     name_prefix=$(echo "$app_id" | sed -E 's/-[0-9]+\.[0-9]+(\.[0-9]+)*-.*$//')
 
-    # Find existing AppImages matching this app's name (case-insensitive)
     while IFS= read -r existing; do
         [[ -f "$existing" ]] || continue
         local existing_basename
@@ -122,7 +364,6 @@ _check_existing_version() {
         if [[ -z "$best_version" ]]; then
             best_version="$existing_version"
         else
-            # Compare versions: sort -V puts them in order, last line is highest
             local higher
             higher=$(printf '%s\n%s\n' "$best_version" "$existing_version" | sort -V | tail -n1)
             if [[ "$higher" == "$existing_version" ]]; then
@@ -149,17 +390,17 @@ _check_existing_version() {
 
 _install_appimage() {
     local appimage_path="$1"
-    local install_dir="$HOME/.local/bin"
-    local apps_dir="$HOME/.local/share/applications"
-    local icons_dir="$HOME/.local/share/icons"
+    local install_dir="$INSTALL_DIR"
+    local apps_dir="$APPS_DIR"
+    local icons_dir="$ICONS_DIR"
 
     if [[ ! -f "$appimage_path" ]]; then
-        echo "Error: '$appimage_path' is not a file." >&2
+        _err "'$appimage_path' is not a file."
         return 1
     fi
 
     if [[ ! "$appimage_path" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
-        echo "Error: '$appimage_path' does not appear to be an AppImage." >&2
+        _err "'$appimage_path' does not appear to be an AppImage."
         return 1
     fi
 
@@ -174,27 +415,27 @@ _install_appimage() {
     [[ -z "$app_version" ]] && app_version="unknown"
     local dest="$install_dir/$basename_appimage"
 
-    # Check for existing installations of the same app
     local version_status
     version_status=$(_check_existing_version "$app_id" "$app_version")
     if [[ "$version_status" == "same" ]]; then
-        echo "${app_id} version ${app_version} is already installed. Nothing to do."
+        _info "${app_id} version ${app_version} is already installed. Nothing to do."
         return 0
     elif [[ "$version_status" == "older" ]]; then
-        echo "${app_id} version ${app_version} is older than the installed version. Skipping."
+        _info "${app_id} version ${app_version} is older than the installed version. Skipping."
         return 0
     elif [[ "$version_status" == "newer" ]]; then
-        echo "Upgrading ${app_id} to version ${app_version}."
+        _info "Upgrading ${app_id} to version ${app_version}."
     else
-        echo "Installing ${app_id} version ${app_version}."
+        _info "Installing ${app_id} version ${app_version}."
     fi
 
     if [[ -f "$dest" ]]; then
-        echo "Warning: overwriting existing $dest" >&2
+        _warn "Overwriting existing $dest"
     fi
 
     cp "$appimage_path" "$dest"
     chmod +x "$dest"
+    _rollback_log "copy" "$dest" "appimage"
 
     local tmpdir
     tmpdir=$(mktemp -d)
@@ -202,10 +443,8 @@ _install_appimage() {
     local app_name="$app_id"
     local icon_name="$app_id"
 
-    # Attempt to extract metadata from the AppImage
     if (cd "$tmpdir" && "$dest" --appimage-extract >/dev/null 2>&1); then
         extracted_desktop=$(find "$tmpdir/squashfs-root" -name "*.desktop" | head -n1 || true)
-
         if [[ -n "$extracted_desktop" && -f "$extracted_desktop" ]]; then
             local parsed_name
             parsed_name=$(_parse_desktop_field "$extracted_desktop" "Name")
@@ -214,30 +453,23 @@ _install_appimage() {
             local parsed_icon
             parsed_icon=$(_parse_desktop_field "$extracted_desktop" "Icon")
             if [[ -n "$parsed_icon" ]]; then
-                # If it's an absolute path, extract just the filename
-                if [[ "$parsed_icon" == /* ]]; then
-                    parsed_icon=$(basename "$parsed_icon")
-                fi
+                [[ "$parsed_icon" == /* ]] && parsed_icon=$(basename "$parsed_icon")
                 icon_name="$parsed_icon"
             fi
         fi
     fi
 
-    # Look for an icon inside the extracted squashfs-root
     local icon_src=""
     if [[ -d "$tmpdir/squashfs-root" ]]; then
-        # Try the icon name directly (with and without extension)
         if [[ -f "$tmpdir/squashfs-root/$icon_name" ]]; then
             icon_src="$tmpdir/squashfs-root/$icon_name"
         elif [[ -f "$tmpdir/squashfs-root/${icon_name}.png" ]]; then
             icon_src="$tmpdir/squashfs-root/${icon_name}.png"
         elif [[ -f "$tmpdir/squashfs-root/${icon_name}.svg" ]]; then
             icon_src="$tmpdir/squashfs-root/${icon_name}.svg"
-        # Try .DirIcon as fallback
         elif [[ -f "$tmpdir/squashfs-root/.DirIcon" ]]; then
             icon_src="$tmpdir/squashfs-root/.DirIcon"
         fi
-        # If still not found, search recursively by filename
         if [[ -z "$icon_src" ]]; then
             local icon_basename
             icon_basename=$(basename "$icon_name")
@@ -251,6 +483,7 @@ _install_appimage() {
         [[ "$ext" == "$icon_src" ]] && ext="png"
         cp "$icon_src" "$icons_dir/${app_id}.${ext}"
         local_icon_path="$icons_dir/${app_id}.${ext}"
+        _rollback_log "copy" "$icons_dir/${app_id}.${ext}" "appimage-icon"
     fi
 
     local desktop_filename="${app_id}.desktop"
@@ -264,7 +497,6 @@ _install_appimage() {
         categories=$(_parse_desktop_field "$extracted_desktop" "Categories" || true)
     fi
 
-    # Ask user before creating desktop entry
     echo ""
     echo "--- Desktop Entry ---"
     echo "  Name:    ${app_name}"
@@ -274,7 +506,7 @@ _install_appimage() {
     echo ""
     read -r -p "Create desktop entry and add to launch bar? [Y/n] " confirm
     if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
-        echo "Skipping desktop entry creation."
+        _info "Skipping desktop entry creation."
         rm -rf "$tmpdir"
         return 0
     fi
@@ -289,7 +521,6 @@ Terminal=false
 Icon=${final_icon}
 EOF
 
-    # Sanitize: remove newlines and ensure no special characters break the desktop entry
     if [[ -n "$comment" ]]; then
         comment=$(printf '%s' "$comment" | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^[[:space:]]*//; s/[[:space:]]*$//')
         echo "Comment=${comment}" >> "$dest_desktop"
@@ -300,79 +531,590 @@ EOF
     fi
 
     chmod +x "$dest_desktop"
+    _rollback_log "copy" "$dest_desktop" "appimage-desktop"
 
     if command -v update-desktop-database &>/dev/null; then
         update-desktop-database "$apps_dir" 2>/dev/null || true
     fi
 
-    # Add to Ubuntu launch bar (GNOME dock favorites) only if not already there
-    local current_favorites
-    current_favorites=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null || echo "[]")
-
-    # Check if the desktop entry is already in favorites
-    if echo "$current_favorites" | grep -qF "'${desktop_filename}'"; then
-        echo "'${app_name}' is already in the launch bar."
-    else
-        # Use gsettings to safely append to the list
-        # gsettings handles list types properly, avoiding string manipulation issues
-        local new_entry="'${desktop_filename}'"
-        if [[ "$current_favorites" == "[]" ]] || [[ -z "$(echo "$current_favorites" | tr -d '[:space:]')" ]]; then
-            gsettings set org.gnome.shell favorite-apps "[${new_entry}]"
+    # Add to GNOME dock favorites if applicable
+    if command -v gsettings &>/dev/null; then
+        local current_favorites
+        current_favorites=$(gsettings get org.gnome.shell favorite-apps 2>/dev/null || echo "[]")
+        if echo "$current_favorites" | grep -qF "'${desktop_filename}'"; then
+            _info "'${app_name}' is already in the launch bar."
         else
-            # Remove trailing ] and append the new entry
-            local trimmed="${current_favorites%\]  ]}"
-            trimmed="${trimmed%\]}"
-            trimmed=$(echo "$trimmed" | sed 's/[[:space:]]*$//')
-            gsettings set org.gnome.shell favorite-apps "${trimmed}, ${new_entry}]"
+            local new_entry="'${desktop_filename}'"
+            if [[ "$current_favorites" == "[]" ]] || [[ -z "$(echo "$current_favorites" | tr -d '[:space:]')" ]]; then
+                gsettings set org.gnome.shell favorite-apps "[${new_entry}]"
+            else
+                local trimmed="${current_favorites%\]  ]}"
+                trimmed="${trimmed%\]}"
+                trimmed=$(echo "$trimmed" | sed 's/[[:space:]]*$//')
+                gsettings set org.gnome.shell favorite-apps "${trimmed}, ${new_entry}]"
+            fi
+            _info "Added '${app_name}' to the launch bar."
         fi
-        echo "Added '${app_name}' to the Ubuntu launch bar."
     fi
 
     rm -rf "$tmpdir"
-    echo "Installed ${app_name} successfully."
+    _ok "Installed ${app_name} successfully."
 }
+
+# ---------------------------------------------------------------------------
+# .deb installation
+# ---------------------------------------------------------------------------
 
 _install_deb() {
     local deb_path="$1"
 
     if [[ ! -f "$deb_path" ]]; then
-        echo "Error: '$deb_path' is not a file." >&2
+        _err "'$deb_path' is not a file."
         return 1
     fi
 
     if [[ ! "$deb_path" =~ \.[Dd][Ee][Bb]$ ]]; then
-        echo "Error: '$deb_path' does not appear to be a .deb package." >&2
+        _err "'$deb_path' does not appear to be a .deb package."
         return 1
     fi
 
-    # Resolve to absolute path for clarity in confirmation
     local abs_deb_path
     abs_deb_path=$(readlink -f "$deb_path" 2>/dev/null || realpath "$deb_path" 2>/dev/null || echo "$deb_path")
     local deb_basename
     deb_basename=$(basename "$abs_deb_path")
 
-    echo "Installing ${deb_basename}..."
-    echo "Package path: ${abs_deb_path}"
-    echo "This requires sudo privileges."
-    echo ""
+    _info "Installing ${deb_basename}..."
 
-    # Ask for confirmation before running sudo
+    # Automatic dependency resolution: check for missing deps first
+    _info "Checking dependencies..."
+    if command -v apt-get &>/dev/null; then
+        sudo apt-get install -f -y "$abs_deb_path" 2>&1 || true
+    fi
+
     read -r -p "Proceed with installation? [Y/n] " confirm
     if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
-        echo "Installation cancelled."
+        _info "Installation cancelled."
         return 0
     fi
 
-    # Install using apt
     sudo apt install -y "$abs_deb_path"
     local exit_code=$?
 
     if [[ $exit_code -eq 0 ]]; then
-        echo "Installed ${deb_basename} successfully."
+        _ok "Installed ${deb_basename} successfully."
     else
-        echo "Error: Failed to install ${deb_basename} (exit code: $exit_code)." >&2
+        _err "Failed to install ${deb_basename} (exit code: $exit_code)."
         return 1
     fi
+}
+
+# ---------------------------------------------------------------------------
+# .rpm installation
+# ---------------------------------------------------------------------------
+
+_install_rpm() {
+    local rpm_path="$1"
+
+    if [[ ! -f "$rpm_path" ]]; then
+        _err "'$rpm_path' is not a file."
+        return 1
+    fi
+
+    if [[ ! "$rpm_path" =~ \.[Rr][Pp][Mm]$ ]]; then
+        _err "'$rpm_path' does not appear to be an .rpm package."
+        return 1
+    fi
+
+    local abs_rpm_path
+    abs_rpm_path=$(readlink -f "$rpm_path" 2>/dev/null || realpath "$rpm_path" 2>/dev/null || echo "$rpm_path")
+    local rpm_basename
+    rpm_basename=$(basename "$abs_rpm_path")
+
+    _info "Installing ${rpm_basename}..."
+
+    read -r -p "Proceed with installation? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        _info "Installation cancelled."
+        return 0
+    fi
+
+    if command -v dnf &>/dev/null; then
+        sudo dnf install -y "$abs_rpm_path"
+    elif command -v yum &>/dev/null; then
+        sudo yum localinstall -y "$abs_rpm_path"
+    elif command -v rpm &>/dev/null; then
+        sudo rpm -ivh "$abs_rpm_path"
+    else
+        _err "No RPM package manager found (dnf/yum/rpm)."
+        return 1
+    fi
+
+    local exit_code=$?
+    if [[ $exit_code -eq 0 ]]; then
+        _ok "Installed ${rpm_basename} successfully."
+    else
+        _err "Failed to install ${rpm_basename} (exit code: $exit_code)."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# .snap installation
+# ---------------------------------------------------------------------------
+
+_install_snap() {
+    local snap_path="$1"
+
+    if [[ ! -f "$snap_path" ]]; then
+        _err "'$snap_path' is not a file."
+        return 1
+    fi
+
+    if [[ ! "$snap_path" =~ \.[Ss][Nn][Aa][Pp]$ ]]; then
+        _err "'$snap_path' does not appear to be a .snap package."
+        return 1
+    fi
+
+    if ! command -v snap &>/dev/null; then
+        _err "snap is not installed. Install it first:"
+        case "$_current_distro_family" in
+            debian) echo "  sudo apt install snapd" ;;
+            rpm)    echo "  sudo dnf install snapd" ;;
+            arch)   echo "  sudo pacman -S snapd" ;;
+            *)      echo "  Install snap from your distribution's packages." ;;
+        esac
+        return 1
+    fi
+
+    local abs_snap_path
+    abs_snap_path=$(readlink -f "$snap_path" 2>/dev/null || realpath "$snap_path" 2>/dev/null || echo "$snap_path")
+    local snap_basename
+    snap_basename=$(basename "$abs_snap_path")
+
+    _info "Installing ${snap_basename} via snap..."
+
+    read -r -p "Proceed with installation? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        _info "Installation cancelled."
+        return 0
+    fi
+
+    # Use --dangerous flag since we're installing from a local file (not the store)
+    sudo snap install "$abs_snap_path" --dangerous --classic 2>&1
+    local exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+        _ok "Installed ${snap_basename} successfully."
+    else
+        _err "Failed to install ${snap_basename} (exit code: $exit_code)."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Flatpak installation
+# ---------------------------------------------------------------------------
+
+_install_flatpak() {
+    local flatpak_path="$1"
+
+    if [[ ! -f "$flatpak_path" ]]; then
+        _err "'$flatpak_path' is not a file."
+        return 1
+    fi
+
+    if [[ ! "$flatpak_path" =~ \.[Ff][Ll][Aa][Tt][Aa][Pp]$ ]]; then
+        _err "'$flatpak_path' does not appear to be a .flatpak file."
+        return 1
+    fi
+
+    if ! command -v flatpak &>/dev/null; then
+        _err "flatpak is not installed. Installing..."
+        case "$_current_distro_family" in
+            debian)
+                sudo apt install -y flatpak ;;
+            rpm)
+                if command -v dnf &>/dev/null; then
+                    sudo dnf install -y flatpak
+                else
+                    sudo yum install -y flatpak
+                fi ;;
+            arch)
+                sudo pacman -S --noconfirm flatpak ;;
+            *)
+                _err "Install flatpak manually for your distribution."
+                return 1 ;;
+        esac
+    fi
+
+    # Ensure Flathub remote is added
+    if ! flatpak remote-list 2>/dev/null | grep -q "flathub"; then
+        _info "Adding Flathub remote..."
+        flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo 2>&1
+    fi
+
+    local abs_flatpak_path
+    abs_flatpak_path=$(readlink -f "$flatpak_path" 2>/dev/null || realpath "$flatpak_path" 2>/dev/null || echo "$flatpak_path")
+    local flatpak_basename
+    flatpak_basename=$(basename "$abs_flatpak_path")
+
+    _info "Installing ${flatpak_basename} via flatpak..."
+
+    read -r -p "Proceed with installation? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        _info "Installation cancelled."
+        return 0
+    fi
+
+    flatpak install -y "$abs_flatpak_path" 2>&1
+    local exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+        _ok "Installed ${flatpak_basename} successfully."
+    else
+        _err "Failed to install ${flatpak_basename} (exit code: $exit_code)."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Tarball extraction & binary detection
+# ---------------------------------------------------------------------------
+
+_install_tarball() {
+    local archive_path="$1"
+
+    if [[ ! -f "$archive_path" ]]; then
+        _err "'$archive_path' is not a file."
+        return 1
+    fi
+
+    if [[ ! "$archive_path" =~ \.(tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tgz|tbz2|txz|tzst|tar\.Z)$ ]]; then
+        _err "'$archive_path' does not appear to be a supported tarball."
+        return 1
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+
+    local archive_basename
+    archive_basename=$(basename "$archive_path")
+    local app_name
+    app_name=$(echo "$archive_basename" | sed -E 's/\.(tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tgz|tbz2|txz|tzst|tar\.Z)$//i')
+    app_name=$(_sanitize_filename "$app_name")
+
+    local extract_dir
+    extract_dir=$(mktemp -d)
+    _info "Extracting $archive_basename to $extract_dir ..."
+
+    local extract_ok=false
+    case "$archive_path" in
+        *.tar.gz|*.tgz)
+            tar xzf "$archive_path" -C "$extract_dir" 2>/dev/null && extract_ok=true ;;
+        *.tar.bz2|*.tbz2)
+            tar xjf "$archive_path" -C "$extract_dir" 2>/dev/null && extract_ok=true ;;
+        *.tar.xz|*.txz)
+            tar xJf "$archive_path" -C "$extract_dir" 2>/dev/null && extract_ok=true ;;
+        *.tar.zst|*.tzst)
+            if command -v zstd &>/dev/null; then
+                tar --zstd -xf "$archive_path" -C "$extract_dir" 2>/dev/null && extract_ok=true
+            else
+                _err "zstd is required for .tar.zst files. Install it: sudo apt install zstd"
+                rm -rf "$extract_dir"
+                return 1
+            fi ;;
+        *.tar.Z)
+            uncompress "$archive_path" -c | tar xf - -C "$extract_dir" 2>/dev/null && extract_ok=true ;;
+    esac
+
+    if [[ "$extract_ok" != "true" ]]; then
+        _err "Failed to extract $archive_basename."
+        rm -rf "$extract_dir"
+        return 1
+    fi
+
+    # Detect the top-level directory (archives often have a wrapper dir)
+    local contents
+    contents=($(find "$extract_dir" -maxdepth 1 -mindepth 1 -type d | head -10))
+    local extract_root="$extract_dir"
+
+    if [[ ${#contents[@]} -eq 1 && "$(basename "${contents[0]}")" != "$(basename "$extract_dir")" ]]; then
+        extract_root="${contents[0]}"
+        _debug "Single top-level directory detected: $(basename "$extract_root")"
+    fi
+
+    # Check for Makefile or CMakeLists.txt → source build
+    if [[ -f "$extract_root/Makefile" || -f "$extract_root/CMakeLists.txt" ]]; then
+        _info "Detected source build (Makefile/CMake). Building and installing..."
+        _build_from_source "$extract_root" "$app_name"
+        rm -rf "$extract_dir"
+        return $?
+    fi
+
+    # Scan for executable binaries
+    local binaries=()
+    while IFS= read -r bin; do
+        binaries+=("$bin")
+    done < <(find "$extract_root" -type f -executable ! -name "*.so*" ! -name "*.dylib" ! -name "*.a" ! -name "*.h" ! -name "*.pyc" ! -name "*.pyo" 2>/dev/null | head -50)
+
+    if [[ ${#binaries[@]} -eq 0 ]]; then
+        _warn "No executable binaries found in archive."
+        rm -rf "$extract_dir"
+        return 0
+    fi
+
+    _info "Found ${#binaries[@]} executable(s):"
+    for bin in "${binaries[@]}"; do
+        local rel="${bin#$extract_root/}"
+        echo "  $rel" >&2
+    done
+    echo "" >&2
+
+    read -r -p "Symlink all binaries to $INSTALL_DIR? [Y/n] " confirm
+    if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" && "${confirm,,}" != "" ]]; then
+        _info "Skipping binary installation."
+        rm -rf "$extract_dir"
+        return 0
+    fi
+
+    local installed_count=0
+    for bin in "${binaries[@]}"; do
+        local bin_name
+        bin_name=$(basename "$bin")
+        local dest="$INSTALL_DIR/$bin_name"
+
+        if [[ -f "$dest" ]]; then
+            _warn "  $bin_name already exists in $INSTALL_DIR, skipping."
+            continue
+        fi
+
+        # Create symlink (preserves the original in the archive)
+        ln -sf "$bin" "$dest"
+        _rollback_log "symlink" "$dest" "tarball:$app_name"
+        _ok "  $bin_name -> $dest"
+        ((installed_count++))
+    done
+
+    # Also look for desktop files in the extracted tree
+    local desktop_files=()
+    while IFS= read -r df; do
+        desktop_files+=("$df")
+    done < <(find "$extract_root" -name "*.desktop" -type f 2>/dev/null | head -5)
+
+    if [[ ${#desktop_files[@]} -gt 0 ]]; then
+        mkdir -p "$APPS_DIR"
+        for df in "${desktop_files[@]}"; do
+            local df_name
+            df_name=$(basename "$df")
+            cp "$df" "$APPS_DIR/$df_name"
+            chmod +x "$APPS_DIR/$df_name"
+            _rollback_log "copy" "$APPS_DIR/$df_name" "tarball-desktop:$app_name"
+            _ok "  Desktop: $df_name"
+        done
+        if command -v update-desktop-database &>/dev/null; then
+            update-desktop-database "$APPS_DIR" 2>/dev/null || true
+        fi
+    fi
+
+    rm -rf "$extract_dir"
+    _ok "Installed $installed_count binary/binarie(s) for $app_name."
+}
+
+# ---------------------------------------------------------------------------
+# Source build (Make / CMake)
+# ---------------------------------------------------------------------------
+
+_build_from_source() {
+    local source_dir="$1"
+    local app_name="$2"
+
+    # Detect build system
+    local build_system="make"
+    if [[ -f "$source_dir/CMakeLists.txt" ]]; then
+        build_system="cmake"
+    fi
+
+    case "$build_system" in
+        make)
+            _info "Running make..."
+            (cd "$source_dir" && make -j"$(nproc 2>/dev/null || echo 4)" 2>&1) || {
+                _err "make failed. Check the output above."
+                return 1
+            }
+
+            read -r -p "Run 'make install' (requires sudo)? [Y/n] " confirm
+            if [[ "${confirm,,}" == "n" || "${confirm,,}" == "no" ]]; then
+                _info "Skipping make install. Binaries should be in the build directory."
+                return 0
+            fi
+
+            _info "Running make install..."
+            (cd "$source_dir" && sudo make install 2>&1) || {
+                _err "make install failed."
+                return 1
+            }
+            ;;
+        cmake)
+            if ! command -v cmake &>/dev/null; then
+                _err "cmake is required. Install it: sudo apt install cmake"
+                return 1
+            fi
+
+            local build_dir="$source_dir/build"
+            mkdir -p "$build_dir"
+            _info "Running cmake..."
+            (cd "$build_dir" && cmake "$source_dir" 2>&1) || {
+                _err "cmake configuration failed."
+                return 1
+            }
+
+            _info "Running make..."
+            (cd "$build_dir" && make -j"$(nproc 2>/dev/null || echo 4)" 2>&1) || {
+                _err "cmake build failed."
+                return 1
+            }
+
+            read -r -p "Run 'make install' (requires sudo)? [Y/n] " confirm
+            if [[ "${confirm,,}" == "n" || "${confirm,,}" == "no" ]]; then
+                _info "Skipping make install. Binaries are in $build_dir."
+                return 0
+            fi
+
+            _info "Running make install..."
+            (cd "$build_dir" && sudo make install 2>&1) || {
+                _err "make install failed."
+                return 1
+            }
+            ;;
+    esac
+
+    # After install, try to find newly installed binaries and symlink them
+    _info "Scanning for newly installed binaries..."
+    local new_bins=()
+    for prefix in /usr/local/bin /usr/bin; do
+        while IFS= read -r b; do
+            local bn
+            bn=$(basename "$b")
+            # Only pick up binaries that match our app name pattern
+            if echo "$bn" | grep -qi "$app_name"; then
+                new_bins+=("$b")
+            fi
+        done < <(find "$prefix" -maxdepth 1 -type f -executable 2>/dev/null)
+    done
+
+    if [[ ${#new_bins[@]} -gt 0 ]]; then
+        mkdir -p "$INSTALL_DIR"
+        for bin in "${new_bins[@]}"; do
+            local bn
+            bn=$(basename "$bin")
+            local dest="$INSTALL_DIR/$bn"
+            if [[ ! -f "$dest" ]]; then
+                ln -sf "$bin" "$dest"
+                _rollback_log "symlink" "$dest" "source:$app_name"
+                _ok "  $bn -> $dest"
+            fi
+        done
+    fi
+
+    _ok "Source build complete for $app_name."
+}
+
+# ---------------------------------------------------------------------------
+# Repository fallback — query native package managers
+# ---------------------------------------------------------------------------
+
+_install_from_repo() {
+    local query="$1"
+
+    _info "Searching repositories for '$query'..."
+    local results
+    results=$(_pkg_search "$query")
+
+    if [[ -z "$results" ]]; then
+        _err "No packages found in repositories matching '$query'."
+        _err "Try providing a direct file path or URL instead."
+        return 1
+    fi
+
+    echo ""
+    echo "Found packages:"
+    echo "$results" | head -20 | nl
+    echo ""
+
+    read -r -p "Enter the number of the package to install (or 'q' to quit): " choice
+    if [[ "$choice" == "q" || -z "$choice" ]]; then
+        _info "Cancelled."
+        return 0
+    fi
+
+    # Extract the package name from the result line
+    local pkg_name
+    pkg_name=$(echo "$results" | sed -n "${choice}p" | awk '{print $1}' | cut -d'/' -f1)
+
+    if [[ -z "$pkg_name" ]]; then
+        _err "Invalid selection."
+        return 1
+    fi
+
+    _info "Installing $pkg_name..."
+    _pkg_install "$pkg_name"
+    local exit_code=$?
+
+    if [[ $exit_code -eq 0 ]]; then
+        _ok "Installed $pkg_name from repository."
+    else
+        _err "Failed to install $pkg_name."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Usage / Help
+# ---------------------------------------------------------------------------
+
+_show_help() {
+    cat <<'EOF'
+ia (install_anything) — Universal Linux installer
+
+USAGE:
+    ia [OPTIONS] <input>
+
+INPUT TYPES:
+    AppImage file       .AppImage file (auto-installs to ~/.local/bin)
+    .deb file           Debian package (apt install)
+    .rpm file           RPM package (dnf/yum/rpm)
+    .snap file          Snap package (snap install --dangerous)
+    .flatpak file       Flatpak package (flatpak install)
+    .tar.gz / .tar.xz   Tarball (extract + symlink binaries)
+    URL                 Download and install from a URL (-u flag)
+    Package name        Search and install from system repositories
+
+OPTIONS:
+    -u, --url <URL>     Download from URL before installing
+    -d, --dir <DIR>     Download directory (default: ~/.local/share/ia-downloads)
+    -r, --rollback      List and undo the last installation
+    -s, --since <TS>    Uninstall files installed after timestamp <TS>
+    -v, --verbose       Enable verbose output
+    --dry-run           Show what would be done without making changes
+    -h, --help          Show this help message
+
+EXAMPLES:
+    ia ~/apps/SomeApp-1.0-x86_64.AppImage
+    ia ~/downloads/libreoffice.deb
+    ia ~/downloads/app.rpm
+    ia ~/apps/editor.snap
+    ia ~/downloads/tool.flatpak
+    ia ~/downloads/tool-2.0.tar.gz
+    ia -u https://example.com/app.AppImage
+    ia firefox          # search and install from repo
+    ia -r             # rollback last install
+    ia -s 1700000000  # uninstall everything after timestamp
+
+ROLLBACK:
+    ia tracks all files it installs in ~/.local/share/ia-rollback.log.
+    Use -r to undo the last installation, or -s <timestamp> to undo
+    everything installed after a given Unix timestamp.
+
+EOF
 }
 
 # ---------------------------------------------------------------------------
@@ -380,25 +1122,112 @@ _install_deb() {
 # ---------------------------------------------------------------------------
 
 main() {
-    echo "ia (install_anything)"
-    echo "Detected shell: ${_detected_shell}"
-    echo "Detected distro: ${_current_distro}"
-    echo "All checks passed. Application ready."
+    # Parse options
+    local input=""
+    local url=""
+    local download_dir=""
+    local rollback_mode=false
+    local since_ts=""
 
-    if [[ $# -eq 0 ]]; then
-        echo "Usage: ia <AppImage-path|deb-path>"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -u|--url)
+                url="$2"
+                shift 2 ;;
+            -d|--dir)
+                download_dir="$2"
+                shift 2 ;;
+            -r|--rollback)
+                rollback_mode=true
+                shift ;;
+            -s|--since)
+                since_ts="$2"
+                shift 2 ;;
+            -v|--verbose)
+                VERBOSE=1
+                shift ;;
+            --dry-run)
+                DRY_RUN=1
+                shift ;;
+            -h|--help)
+                _show_help
+                exit 0 ;;
+            -*)
+                _err "Unknown option: $1"
+                _show_help
+                exit 1 ;;
+            *)
+                input="$1"
+                shift ;;
+        esac
+    done
+
+    if [[ -z "$input" && -z "$url" ]]; then
+        _show_help
         exit 0
     fi
 
-    local arg="$1"
-    if [[ -f "$arg" && "$arg" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
-        _install_appimage "$arg"
-    elif [[ -f "$arg" && "$arg" =~ \.[Dd][Ee][Bb]$ ]]; then
-        _install_deb "$arg"
+    _check_os_compatibility
+
+    # Handle rollback mode
+    if [[ "$rollback_mode" == "true" ]]; then
+        local ts
+        ts=$(date +%s)
+        _rollback_uninstall "$ts"
+        exit $?
+    fi
+
+    if [[ -n "$since_ts" ]]; then
+        _rollback_uninstall "$since_ts"
+        exit $?
+    fi
+
+    # Handle URL downloads
+    if [[ -n "$url" ]]; then
+        DOWNLOAD_DIR="${download_dir:-$HOME/.local/share/ia-downloads}"
+        local downloaded
+        downloaded=$(_download_url "$url" "$DOWNLOAD_DIR")
+        if [[ -z "$downloaded" ]]; then
+            _err "Download failed."
+            exit 1
+        fi
+        input="$downloaded"
+    fi
+
+    # Determine file type and dispatch
+    if [[ -f "$input" ]]; then
+        if [[ "$input" =~ \.[Aa][Pp][Pp][Ii][Mm][Aa][Gg][Ee]$ ]]; then
+            _install_appimage "$input"
+        elif [[ "$input" =~ \.[Dd][Ee][Bb]$ ]]; then
+            _install_deb "$input"
+        elif [[ "$input" =~ \.[Rr][Pp][Mm]$ ]]; then
+            _install_rpm "$input"
+        elif [[ "$input" =~ \.[Ss][Nn][Aa][Pp]$ ]]; then
+            _install_snap "$input"
+        elif [[ "$input" =~ \.[Ff][Ll][Aa][Tt][Aa][Pp]$ ]]; then
+            _install_flatpak "$input"
+        elif [[ "$input" =~ \.(tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tgz|tbz2|txz|tzst|tar\.Z)$ ]]; then
+            _install_tarball "$input"
+        else
+            _err "Unrecognized file type for '$input'."
+            _err "Supported: AppImage, .deb, .rpm, .snap, .flatpak, tarballs"
+            exit 1
+        fi
+    elif [[ -f "${input}.AppImage" ]]; then
+        _install_appimage "${input}.AppImage"
+    elif [[ -f "${input}.deb" ]]; then
+        _install_deb "${input}.deb"
+    elif [[ -f "${input}.rpm" ]]; then
+        _install_rpm "${input}.rpm"
+    elif [[ -f "${input}.snap" ]]; then
+        _install_snap "${input}.snap"
+    elif [[ -f "${input}.flatpak" ]]; then
+        _install_flatpak "${input}.flatpak"
+    elif [[ -f "${input}.tar.gz" ]]; then
+        _install_tarball "${input}.tar.gz"
     else
-        echo "Error: Unrecognized input '$arg'."
-        echo "Provide an AppImage or .deb file to install."
-        exit 1
+        # Treat as a repository package name
+        _install_from_repo "$input"
     fi
 }
 

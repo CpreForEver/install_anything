@@ -37,7 +37,7 @@ chmod +x "$INSTALL_DIR/ia"
 
 echo ""
 echo "Done! ia is installed at $INSTALL_DIR/ia"
-echo "Run it with: ia <AppImage-or-deb-path>"
+echo "Run it with: ia <AppImage|deb|rpm|snap|flatpak|tarball|URL|package-name>"
 echo ""
 echo "Note: You may need to restart your terminal or run:"
 echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
